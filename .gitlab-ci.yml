@@ -1,0 +1,158 @@
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH
+      when: never
+
+stages:
+  - lint
+  - build
+  - test
+  - publish
+
+variables:
+  CI_IMAGE: ubuntu:noble-20260917@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
+  GO_IMAGE: golang:1.26.0@sha256:fb612b7831d53a89cbc0aaa7855b69ad7b0caf603715860cf538df854d047b84
+  RELEASE_IMAGE: registry.gitlab.com/gitlab-org/cli:v1.122.0@sha256:ca113f949a17d119984884b8937ae7aeff7b471ecaafc6ade015cc9c23707fc9
+  APT_SNAPSHOT: 20261012T000000Z
+  UBUNTU_SERIAL: "20260926"
+  UBUNTU_KEY_FINGERPRINT: D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+  COSIGN_VERSION: v2.6.5
+  PACKAGE_NAME: ubuntu-noble-docker
+  BUILD_DIR: $CI_PROJECT_DIR/build
+  APT_CACHE_DIR: $CI_PROJECT_DIR/.cache/apt
+
+default:
+  image: $CI_IMAGE
+  interruptible: true
+
+.image_rules: &image_rules
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - .gitlab-ci.yml
+        - guest/**/*
+        - keys/**/*
+        - scripts/**/*
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+
+.release_tag_rules: &release_tag_rules
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+
+lint:
+  stage: lint
+  needs: []
+  cache:
+    key: apt-lint-$APT_SNAPSHOT
+    paths:
+      - .cache/apt/
+  script:
+    - bash scripts/ci-tools.sh shellcheck yamllint
+    - shellcheck scripts/*.sh guest/*.sh
+    - 'yamllint --strict -d "{extends: relaxed, rules: {line-length: disable}}" .gitlab-ci.yml'
+
+build:
+  stage: build
+  <<: *image_rules
+  needs: []
+  timeout: 2h
+  cache:
+    key: apt-build-$APT_SNAPSHOT
+    paths:
+      - .cache/apt/
+  script:
+    - bash scripts/ci-tools.sh libguestfs-tools isc-dhcp-client linux-image-virtual qemu-utils python3-yaml curl gnupg
+    - bash scripts/fetch-base.sh
+    - bash scripts/build.sh
+  artifacts:
+    access: developer
+    expire_in: 3 days
+    paths:
+      - build/*.qcow2
+      - build/image.env
+    reports:
+      dotenv: build/image.env
+
+boot-test:
+  stage: test
+  <<: *image_rules
+  needs:
+    - build
+  timeout: 2h
+  cache:
+    key: apt-boot-test-$APT_SNAPSHOT
+    paths:
+      - .cache/apt/
+  script:
+    - bash scripts/ci-tools.sh qemu-system-x86 qemu-utils cloud-image-utils
+    - bash scripts/boot-test.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - build/boot-test/serial.log
+      - build/boot-test/results.log
+
+publish:
+  stage: publish
+  image: $GO_IMAGE
+  <<: *release_tag_rules
+  interruptible: false
+  needs:
+    - build
+    - job: boot-test
+      artifacts: false
+    - job: lint
+      artifacts: false
+  variables:
+    COSIGN_YES: "true"
+  id_tokens:
+    SIGSTORE_ID_TOKEN:
+      aud: sigstore
+  script:
+    - bash scripts/publish.sh
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - build/SHA256SUMS
+      - build/SHA256SUMS.bundle
+    reports:
+      dotenv: build/image.env
+
+release:
+  stage: publish
+  image: $RELEASE_IMAGE
+  <<: *release_tag_rules
+  interruptible: false
+  needs:
+    - job: publish
+      artifacts: true
+  script:
+    - echo "Creating release ${CI_COMMIT_TAG} for ${IMAGE_FILE}"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: "$CI_COMMIT_TAG: Ubuntu 24.04 $IMAGE_UBUNTU_SERIAL with Docker $IMAGE_DOCKER_VERSION"
+    description: |
+      Ubuntu 24.04 (noble) cloud image serial `$IMAGE_UBUNTU_SERIAL` with Docker Engine `$IMAGE_DOCKER_PACKAGE` from the Ubuntu archive.
+
+      - Image: `$IMAGE_FILE`, QCOW2, $IMAGE_FILE_BYTES bytes, virtual size $IMAGE_VIRTUAL_BYTES bytes
+      - SHA-256: `$IMAGE_SHA256`
+      - Download: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/$IMAGE_FILE
+
+      Magalu Cloud imports custom images only from an Object Storage presigned URL. Use `scripts/import-to-magalu.sh --version $CI_COMMIT_TAG --bucket <private bucket>`, described in the README.
+    assets:
+      links:
+        - name: $IMAGE_FILE
+          url: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/$IMAGE_FILE
+          link_type: image
+        - name: SHA256SUMS
+          url: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/SHA256SUMS
+          link_type: other
+        - name: SHA256SUMS.bundle
+          url: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/SHA256SUMS.bundle
+          link_type: other
