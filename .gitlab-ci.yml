@@ -5,6 +5,7 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
     - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
     - if: $CI_COMMIT_BRANCH
       when: never
 
@@ -17,7 +18,7 @@ stages:
 variables:
   CI_IMAGE: ubuntu:noble-20260917@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
   GO_IMAGE: golang:1.26.0@sha256:fb612b7831d53a89cbc0aaa7855b69ad7b0caf603715860cf538df854d047b84
-  RELEASE_IMAGE: registry.gitlab.com/gitlab-org/cli:v1.122.0@sha256:ca113f949a17d119984884b8937ae7aeff7b471ecaafc6ade015cc9c23707fc9
+  NODE_IMAGE: node:24.21.0-trixie@sha256:1278a37eb510ec1606fba0e80f554bcc941ae0b44f35ae373c4822ae7717c64d
   APT_SNAPSHOT: 20261012T000000Z
   UBUNTU_SERIAL: "20260926"
   UBUNTU_KEY_FINGERPRINT: D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
@@ -30,8 +31,16 @@ default:
   image: $CI_IMAGE
   interruptible: true
 
+.not_on_main_push: &not_on_main_push
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      when: never
+    - when: on_success
+
 .image_rules: &image_rules
   rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      when: never
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         - .gitlab-ci.yml
@@ -46,6 +55,7 @@ default:
 
 lint:
   stage: lint
+  <<: *not_on_main_push
   needs: []
   cache:
     key: apt-lint-$APT_SNAPSHOT
@@ -55,6 +65,22 @@ lint:
     - bash scripts/ci-tools.sh shellcheck yamllint
     - shellcheck scripts/*.sh guest/*.sh
     - 'yamllint --strict -d "{extends: relaxed, rules: {line-length: disable}}" .gitlab-ci.yml'
+
+semantic-release-config:
+  stage: lint
+  image: $NODE_IMAGE
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - .gitlab-ci.yml
+        - .releaserc.json
+        - ci/release/**/*
+  needs: []
+  script:
+    - npm ci --prefix ci/release --ignore-scripts --no-audit --no-fund
+    - ci/release/node_modules/.bin/semantic-release --dry-run
+    - node ci/release/check-config.mjs
+    - node --check ci/release/update-release.mjs
 
 build:
   stage: build
@@ -124,35 +150,42 @@ publish:
     reports:
       dotenv: build/image.env
 
+semantic-release:
+  stage: publish
+  image: $NODE_IMAGE
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+  interruptible: false
+  resource_group: semantic-release
+  environment:
+    name: semantic-release
+    action: access
+  needs: []
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - npm ci --prefix ci/release --ignore-scripts --no-audit --no-fund
+    - ci/release/node_modules/.bin/semantic-release --repository-url "${CI_PROJECT_URL}.git"
+
 release:
   stage: publish
-  image: $RELEASE_IMAGE
+  image: $NODE_IMAGE
   <<: *release_tag_rules
   interruptible: false
   needs:
     - job: publish
       artifacts: true
+  retry:
+    max: 2
+    when:
+      - script_failure
+      - api_failure
+      - runner_system_failure
+      - runner_interrupted
+      - runner_external_dependency_failure
+      - stuck_pending_with_matching_runners
+      - stuck_pending_no_matching_runners
+      - no_updates_running
+      - no_updates_canceling
   script:
-    - echo "Creating release ${CI_COMMIT_TAG} for ${IMAGE_FILE}"
-  release:
-    tag_name: $CI_COMMIT_TAG
-    name: "$CI_COMMIT_TAG: Ubuntu 24.04 $IMAGE_UBUNTU_SERIAL with Docker $IMAGE_DOCKER_VERSION"
-    description: |
-      Ubuntu 24.04 (noble) cloud image serial `$IMAGE_UBUNTU_SERIAL` with Docker Engine `$IMAGE_DOCKER_PACKAGE` from the Ubuntu archive.
-
-      - Image: `$IMAGE_FILE`, QCOW2, $IMAGE_FILE_BYTES bytes, virtual size $IMAGE_VIRTUAL_BYTES bytes
-      - SHA-256: `$IMAGE_SHA256`
-      - Download: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/$IMAGE_FILE
-
-      Magalu Cloud imports custom images only from an Object Storage presigned URL. Use `scripts/import-to-magalu.sh --version $CI_COMMIT_TAG --bucket <private bucket>`, described in the README.
-    assets:
-      links:
-        - name: $IMAGE_FILE
-          url: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/$IMAGE_FILE
-          link_type: image
-        - name: SHA256SUMS
-          url: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/SHA256SUMS
-          link_type: other
-        - name: SHA256SUMS.bundle
-          url: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$CI_COMMIT_TAG/SHA256SUMS.bundle
-          link_type: other
+    - node ci/release/update-release.mjs

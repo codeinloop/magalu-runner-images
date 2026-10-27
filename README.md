@@ -35,11 +35,17 @@ cosign verify-blob --bundle SHA256SUMS.bundle \
   SHA256SUMS
 ```
 
-Versions are `vMAJOR.MINOR.PATCH` tags cut by a maintainer:
+Versions are `vMAJOR.MINOR.PATCH` tags, and nobody creates them by hand. [semantic-release](https://semantic-release.org/) picks the next version from the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) that reach `main`:
 
-- MAJOR: a new Ubuntu release, or a change in what the image guarantees.
-- MINOR: a new base serial or a new Docker version.
-- PATCH: a fix in the build.
+- `feat` gives a minor version, for example for a new base serial or a new Docker version.
+- `fix` or `perf` gives a patch version, for example for a fix in the build.
+- A revert made with `git revert`, whose message says `This reverts commit <sha>.`, gives a patch version.
+- A breaking change, marked with `!` after the type or with a `BREAKING CHANGE:` footer, gives a major version, for example for a new Ubuntu release or a change in what the image guarantees.
+- Other types, such as `docs`, `ci`, `test` or `chore`, give no release.
+
+Only the commits that reach `main` count. A squash merge leaves a single commit whose message is, by default, the merge request title, so that title must be a Conventional Commit too.
+
+The first release is v1.0.0. See [CI](#ci) for how a release is made.
 
 ## Import into Magalu Cloud
 
@@ -145,9 +151,23 @@ The image and `image.env`, which records its name, size, SHA-256, Ubuntu serial 
 
 ## CI
 
-- Merge request pipelines lint the scripts (`shellcheck`) and the pipeline (`yamllint`), build the image and boot-test it. The boot test starts the image under qemu with a NoCloud seed and waits for cloud-init. It then checks that cloud-init finished without errors, that the `ubuntu` user is in the `docker` group, that `docker info` and `docker run` work as `ubuntu` without `sudo`, that the SSH host keys and the machine ID were regenerated, and that the root partition grew.
-- Pipelines for `vX.Y.Z` tags do the same, then sign `SHA256SUMS` keyless with cosign, publish the files to the package registry, check that they download without credentials, and create the release.
-- No CI/CD variables or secrets are needed, and CI never talks to Magalu Cloud.
+- Merge request pipelines lint the scripts (`shellcheck`) and the pipeline (`yamllint`). They build the image and boot-test it only when `.gitlab-ci.yml`, `guest/`, `keys/` or `scripts/` change. The boot test starts the image under qemu with a NoCloud seed and waits for cloud-init. It then checks that cloud-init finished without errors, that the `ubuntu` user is in the `docker` group, that `docker info` and `docker run` work as `ubuntu` without `sudo`, that the SSH host keys and the machine ID were regenerated, and that the root partition grew.
+- Merge requests that change `.gitlab-ci.yml`, `.releaserc.json` or `ci/release/` also check the semantic-release setup, without a token.
+- A push to `main` runs only the `semantic-release` job. It reads the commits since the last `vX.Y.Z` tag and stops if none of them calls for a release. Otherwise it pushes the next tag and creates the GitLab release, with notes generated from the commits. It never commits to `main`.
+- The pipeline of that tag builds and boot-tests the image, signs `SHA256SUMS` keyless with cosign, publishes the files to the package registry, and checks that they download without credentials. Its `release` job then fills in the release: it renames it to `vX.Y.Z: Ubuntu 24.04 <serial> with Docker <version>`, appends the image details to the notes and adds the links to the three files. If the release does not exist, for example because semantic-release stopped after pushing the tag, the job creates it, and that release then has only the image details, with no notes generated from the commits.
+- semantic-release creates the release as soon as it pushes the tag, so the release shows no files while its tag pipeline is still running, and `scripts/import-to-magalu.sh --version` fails for that tag until the tag pipeline publishes them. If the tag pipeline fails, retry the failed jobs (the `release` job is safe to retry) or fix forward with a `fix:` commit.
+- Only the `semantic-release` job needs a CI/CD variable (see [Release setup](#release-setup)). The other jobs need no variables or secrets, and CI never talks to Magalu Cloud.
+
+### Release setup
+
+The `semantic-release` job needs a CI/CD variable named `GITLAB_TOKEN`, set by a Maintainer:
+
+- The value is a GitLab access token with the `api` and `write_repository` scopes, to create the release and push the tag: a personal access token of a service account, or a project access token. The token's user needs the **Maintainer** role in this project, because only Maintainers may create the protected `v*` tags. `main` stays protected with "Allowed to push" set to No one: semantic-release pushes only the tag, never `main`.
+- The variable is **Protected** (only pipelines on protected branches and tags get it), **Masked** and **Hidden**.
+- Its environment scope is `semantic-release`, so that only the `semantic-release` job gets it, and not every job of the tag pipelines.
+- Access tokens expire. Renew the token before its expiry date, otherwise the `semantic-release` job fails and nothing is released.
+
+The tag must be pushed with this token, not with the CI/CD job token: a push made with the job token does not start a pipeline, so the release would get no image.
 
 ## License
 
